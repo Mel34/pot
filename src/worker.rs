@@ -303,9 +303,25 @@ impl Reporter {
         command: &mut Command,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), JobError> {
+        self.run_observing(label, command, cancel, |_| {})
+    }
+
+    /// Stream output normally while inspecting completed lines.
+    pub(crate) fn run_observing(
+        &self,
+        label: &str,
+        command: &mut Command,
+        cancel: &dyn Fn() -> bool,
+        mut observe: impl FnMut(&str),
+    ) -> Result<(), JobError> {
         self.note(&format!("$ {}", proc::display_command(command)));
 
-        let outcome = proc::run(command, cancel, &mut |chunk| self.chunk(chunk));
+        let outcome = proc::run(command, cancel, &mut |chunk| {
+            if let Chunk::Line(line) = &chunk {
+                observe(line);
+            }
+            self.chunk(chunk);
+        });
 
         match outcome {
             Ok(outcome) if outcome.success() => Ok(()),
