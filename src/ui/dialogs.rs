@@ -9,42 +9,15 @@ use crossterm::{
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::{Alignment, Constraint, Direction, Layout},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph},
 };
 
 use crate::theme::*;
 
-pub fn draw_dialog_box(f: &mut Frame, width: u16, height: u16) -> Rect {
-    let screen = f.area();
-    let w = width.min(screen.width.saturating_sub(4));
-    let h = height.min(screen.height.saturating_sub(2));
-
-    let x = (screen.width.saturating_sub(w)) / 2;
-    let y = (screen.height.saturating_sub(h)) / 2;
-
-    let shadow_rect = Rect {
-        x: (x + 2).min(screen.width - 1),
-        y: (y + 1).min(screen.height - 1),
-        width: w.min(screen.width.saturating_sub(x + 2)),
-        height: h.min(screen.height.saturating_sub(y + 1)),
-    };
-    f.render_widget(
-        Block::default().style(Style::default().bg(NC_BLACK)),
-        shadow_rect,
-    );
-
-    let dialog_rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, dialog_rect);
-    dialog_rect
-}
+pub use crate::commander_ui::draw_dialog_box;
 
 pub fn draw_help_dialog(f: &mut Frame) {
     let dialog_rect = draw_dialog_box(f, 76, 21);
@@ -119,41 +92,7 @@ pub fn draw_help_dialog(f: &mut Frame) {
 }
 
 pub fn draw_message_dialog(f: &mut Frame, title: &str, msg: &str) {
-    let screen = f.area();
-    let width = 68.min(screen.width.saturating_sub(4));
-    let height = 12.min(screen.height.saturating_sub(2));
-
-    let dialog_rect = draw_dialog_box(f, width, height);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(Color::Red))
-        .style(Style::default().bg(NC_BLUE).fg(NC_WHITE))
-        .title(Span::styled(
-            format!(" [ {title} ] "),
-            Style::default().fg(NC_YELLOW).add_modifier(Modifier::BOLD),
-        ));
-
-    let text = vec![
-        Line::from(""),
-        Line::from(Span::styled(msg, Style::default().fg(NC_WHITE))),
-        Line::from(""),
-        Line::from(Span::styled(
-            "[ Press ESC or Enter to close ]",
-            Style::default()
-                .bg(NC_CYAN)
-                .fg(NC_BLACK)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
-
-    let p = Paragraph::new(text)
-        .block(block)
-        .alignment(Alignment::Center)
-        .wrap(Wrap { trim: false });
-
-    f.render_widget(p, dialog_rect);
+    crate::commander_ui::draw_notice(f, title, msg);
 }
 
 pub fn first_start(title: &str, message: &str, hostname: &str) -> io::Result<bool> {
