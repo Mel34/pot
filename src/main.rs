@@ -1,3 +1,4 @@
+mod commander_ui;
 mod config;
 mod cookbook;
 mod diag;

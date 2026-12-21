@@ -1,3 +1,4 @@
+use crate::commander_ui::keys;
 pub mod bottom_bar;
 pub mod dialogs;
 pub mod panes;
@@ -378,7 +379,7 @@ pub fn run(
                 if let Some(ref m) = modal {
                     match m {
                         Modal::Help => {
-                            if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter) {
+                            if matches!(key.code, KeyCode::Esc | KeyCode::F(keys::HELP) | KeyCode::Enter) {
                                 modal = None;
                             }
                         }
@@ -392,10 +393,10 @@ pub fn run(
                 }
 
                 match key.code {
-                    KeyCode::F(1) => {
+                    KeyCode::F(keys::HELP) => {
                         modal = Some(Modal::Help);
                     }
-                    KeyCode::F(10) | KeyCode::Char('q') => {
+                    KeyCode::F(keys::QUIT) | KeyCode::Char('q') => {
                         break;
                     }
                     KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
@@ -404,11 +405,42 @@ pub fn run(
                             ActivePane::Right => ActivePane::Left,
                         };
                     }
-                    KeyCode::F(3) => {
+                    KeyCode::F(keys::VIEW) => {
                         right_mode = match right_mode {
                             RightPaneMode::Patches => RightPaneMode::BuildLog,
                             RightPaneMode::BuildLog => RightPaneMode::Patches,
                         };
+                    }
+                    KeyCode::F(keys::REFRESH) => {
+                        match crate::helper::sync_packages(&env.repository_name) {
+                            Ok(()) => {
+                                for (index, recipe) in recipes.iter().enumerate() {
+                                    if worker_status[index].is_some()
+                                        || cook_status[index].as_deref()
+                                            == Some("[checking update...]")
+                                    {
+                                        continue;
+                                    }
+
+                                    cook_status[index] =
+                                        Some("[checking update...]".to_owned());
+
+                                    worker
+                                        .send(WorkerCommand::CheckUpdate(CheckUpdateReq {
+                                            recipe_index: index,
+                                            recipe_name: recipe.name.clone(),
+                                        }))
+                                        .map_err(|_| {
+                                            io::Error::other("worker send failed")
+                                        })?;
+                                }
+                            }
+                            Err(error) => {
+                                modal = Some(Modal::Notice(format!(
+                                    "Database refresh failed: {error}"
+                                )));
+                            }
+                        }
                     }
                     KeyCode::Esc => {
                         if right_mode == RightPaneMode::BuildLog {
@@ -563,7 +595,7 @@ pub fn run(
                                     }
                                 }
                             }
-                            KeyCode::F(2) | KeyCode::Char('c') => {
+                            KeyCode::F(keys::ACTION) | KeyCode::Char('c') => {
                                 if let Some(recipe) = recipes.get(recipe_cursor) {
                                     if worker_status[recipe_cursor].is_none() {
                                         let is_prepared =
@@ -590,7 +622,7 @@ pub fn run(
                                     }
                                 }
                             }
-                            KeyCode::F(4) | KeyCode::Char('r') => {
+                            KeyCode::F(keys::SPECIAL) | KeyCode::Char('r') => {
                                 if let Some(recipe) = recipes.get(recipe_cursor) {
                                     let verify = recipe
                                         .patches
@@ -616,38 +648,7 @@ pub fn run(
                                         .map_err(|_| io::Error::other("worker send failed"))?;
                                 }
                             }
-                            KeyCode::F(5) => {
-                                match crate::helper::sync_packages(&env.repository_name) {
-                                    Ok(()) => {
-                                        for (index, recipe) in recipes.iter().enumerate() {
-                                            if worker_status[index].is_some()
-                                                || cook_status[index].as_deref()
-                                                    == Some("[checking update...]")
-                                            {
-                                                continue;
-                                            }
-
-                                            cook_status[index] =
-                                                Some("[checking update...]".to_owned());
-
-                                            worker
-                                                .send(WorkerCommand::CheckUpdate(CheckUpdateReq {
-                                                    recipe_index: index,
-                                                    recipe_name: recipe.name.clone(),
-                                                }))
-                                                .map_err(|_| {
-                                                    io::Error::other("worker send failed")
-                                                })?;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        modal = Some(Modal::Notice(format!(
-                                            "Database refresh failed: {error}"
-                                        )));
-                                    }
-                                }
-                            }
-                            KeyCode::F(8) | KeyCode::Char('a') => {
+                            KeyCode::F(keys::REMOVE_OR_ABORT) | KeyCode::Char('a') => {
                                 let _ = worker.send(WorkerCommand::Abort {
                                     recipe_index: recipe_cursor,
                                 });
@@ -710,7 +711,7 @@ pub fn run(
                                         }
                                     }
                                 }
-                                KeyCode::F(2) => {
+                                KeyCode::F(keys::ACTION) => {
                                     if let Some(recipe) = recipes.get_mut(recipe_cursor) {
                                         let patches = recipe
                                             .patches
@@ -741,7 +742,7 @@ pub fn run(
                                         }
                                     }
                                 }
-                                KeyCode::F(4) | KeyCode::Char('r') => {
+                                KeyCode::F(keys::SPECIAL) | KeyCode::Char('r') => {
                                     if let Some(recipe) = recipes.get(recipe_cursor) {
                                         let verify = recipe
                                             .patches
@@ -767,7 +768,7 @@ pub fn run(
                                             .map_err(|_| io::Error::other("worker send failed"))?;
                                     }
                                 }
-                                KeyCode::F(8) | KeyCode::Char('a') => {
+                                KeyCode::F(keys::REMOVE_OR_ABORT) | KeyCode::Char('a') => {
                                     let _ = worker.send(WorkerCommand::Abort {
                                         recipe_index: recipe_cursor,
                                     });
@@ -819,7 +820,7 @@ pub fn run(
                                 KeyCode::Char(' ') => {
                                     auto_scroll = !auto_scroll;
                                 }
-                                KeyCode::F(8) | KeyCode::Char('a') => {
+                                KeyCode::F(keys::REMOVE_OR_ABORT) | KeyCode::Char('a') => {
                                     let _ = worker.send(WorkerCommand::Abort {
                                         recipe_index: recipe_cursor,
                                     });
