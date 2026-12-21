@@ -27,7 +27,11 @@ pub fn state(cache_dir: &Path, recipe: &str) -> PrepState {
     let work_root = cache_dir.join("work");
     let work_dir = work_root.join(recipe);
 
-    if marker_path(&work_root, recipe).exists() {
+    // Missing is the only error that proves there is no invalidation marker.
+    if !matches!(
+        fs::symlink_metadata(marker_path(&work_root, recipe)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
         return PrepState::Incomplete;
     }
 
@@ -45,6 +49,148 @@ pub fn state(cache_dir: &Path, recipe: &str) -> PrepState {
 /// Exists while a preparation is under way (or died half way).
 fn marker_path(work_root: &Path, recipe: &str) -> PathBuf {
     work_root.join(format!(".{recipe}.incomplete"))
+}
+
+/// Invalidate a recipe before attempting any reset or source preparation.
+fn invalidate(work_root: &Path, recipe: &str) -> std::io::Result<()> {
+    fs::create_dir_all(work_root)?;
+    let marker = marker_path(work_root, recipe);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(marker)?.is_file() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("invalid preparation marker"))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Move the old cache out of the active recipe path before deleting it.
+/// A restricted descendant (e.g. makepkg's pkg directory) cannot prevent a
+/// fresh preparation. Keep and report any remainder if deletion fails.
+fn retire_workspace(
+    work_dir: &Path,
+    cleanup: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Option<(PathBuf, std::io::Error)>> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    let meta = match fs::symlink_metadata(work_dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_dir() {
+        return Err(std::io::Error::other("workspace is not a real directory"));
+    }
+    let parent = work_dir
+        .parent()
+        .ok_or_else(|| std::io::Error::other("workspace has no parent"))?;
+    let name = work_dir
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("workspace has no name"))?;
+    let quarantine = loop {
+        let candidate = parent.join(format!(
+            ".retired-{}-{}-{}",
+            name.to_string_lossy(),
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    if let Err(error) = fs::rename(work_dir, quarantine.join("tree")) {
+        let _ = fs::remove_dir(&quarantine);
+        return Err(error);
+    }
+    match cleanup(&quarantine) {
+        Ok(()) => Ok(None),
+        Err(error) => Ok(Some((quarantine, error))),
+    }
+}
+
+/// makepkg can leave its generated pkg directory inaccessible to the owner.
+/// Repair only owner access on directories inside the private retired tree.
+/// Do not follow symlinks, modify files, change ownership, or cross devices.
+fn repair_owned_directories(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn at_path(error: std::io::Error, operation: &str, path: &Path) -> std::io::Error {
+        std::io::Error::new(
+            error.kind(),
+            format!("{operation} {}: {error}", path.display()),
+        )
+    }
+
+    let owner = nix::unistd::geteuid().as_raw();
+    let device = fs::symlink_metadata(root)
+        .map_err(|e| at_path(e, "cannot inspect", root))?
+        .dev();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).map_err(|e| at_path(e, "cannot inspect", &path))?;
+        if !meta.is_dir() {
+            continue;
+        }
+        if meta.uid() != owner || meta.dev() != device {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to repair non-owned directory or mount at {}",
+                    path.display()
+                ),
+            ));
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o700))
+                .map_err(|e| at_path(e, "cannot restore owner access to", &path))?;
+        }
+        for entry in fs::read_dir(&path).map_err(|e| at_path(e, "cannot list", &path))? {
+            let entry = entry.map_err(|e| at_path(e, "cannot read directory entry in", &path))?;
+            if entry
+                .file_type()
+                .map_err(|e| at_path(e, "cannot inspect", &entry.path()))?
+                .is_dir()
+            {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clear_retired_workspace(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            repair_owned_directories(path)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+fn discard_workspace(work_dir: &Path, rep: &Reporter) -> Result<(), JobError> {
+    if let Some((path, error)) = retire_workspace(work_dir, clear_retired_workspace)
+        .map_err(|error| format!("cannot retire {}: {error}", work_dir.display()))?
+    {
+        rep.note(&format!(
+            "old workspace retained at {}: {error}; continuing with fresh sources",
+            path.display(),
+        ));
+    }
+    Ok(())
 }
 
 /// A `git+` entry of the PKGBUILD's `source` array.
@@ -159,6 +305,11 @@ pub fn prepare_sources(
         )));
     }
 
+    // This must precede resolving, cancellation and any destructive step.
+    // On failure the old tree must not become cookable again.
+    invalidate(&work_root, recipe)
+        .map_err(|error| format!("cannot invalidate {}: {error}", work_dir.display()))?;
+
     rep.phase("resolving the current package version");
 
     let resolved = package::resolve(recipe, &env.repository_name)?;
@@ -170,24 +321,12 @@ pub fn prepare_sources(
 
     check_cancelled(cancel)?;
 
-    if work_dir.exists() {
-        rep.phase(if reset {
-            "removing the old source tree"
-        } else {
-            "discarding the incomplete source tree from an earlier attempt"
-        });
-
-        fs::remove_dir_all(&work_dir)
-            .map_err(|error| format!("cannot remove {}: {error}", work_dir.display()))?;
-    }
-
-    fs::create_dir_all(&work_root)
-        .map_err(|error| format!("cannot create {}: {error}", work_root.display()))?;
-
-    // Until this is removed again the tree does not count as prepared, so an
-    // interrupted attempt can never show up as "ready to cook".
-    fs::write(&marker, &resolved.version)
-        .map_err(|error| format!("cannot write {}: {error}", marker.display()))?;
+    rep.phase(if reset {
+        "retiring the old source tree"
+    } else {
+        "discarding any incomplete source tree from an earlier attempt"
+    });
+    discard_workspace(&work_dir, rep)?;
 
     env.forget_sources(&work_dir);
 
@@ -228,8 +367,7 @@ pub fn prepare_sources(
 
             rep.phase("retrying preparation from a fresh source tree");
             check_cancelled(cancel)?;
-            fs::remove_dir_all(&work_dir)
-                .map_err(|error| format!("cannot remove {}: {error}", work_dir.display()))?;
+            discard_workspace(&work_dir, rep)?;
             env.forget_sources(&work_dir);
             clone_and_prefetch(env, recipe, &resolved.version, rep, cancel, &mut fetched)?;
             // Only the first attempt can trigger a retry.
@@ -899,6 +1037,73 @@ pkgbase = nautilus
             fs::read_to_string(fixed.join("backport")).unwrap(),
             "fixed\n"
         );
+    }
+
+    #[test]
+    fn reset_clears_a_restricted_makepkg_workspace_without_touching_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let cache = std::env::temp_dir().join(format!("pot-retire-perms-{}", std::process::id()));
+        let work = cache.join("work/pkg");
+        let pkg = work.join("pkg/nested");
+        let outside = cache.join("outside");
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(work.join("src")).unwrap();
+        fs::create_dir_all(&pkg).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(pkg.join("artifact"), "discard me").unwrap();
+        fs::write(outside.join("sentinel"), "keep me").unwrap();
+        symlink(&outside, work.join("outside-link")).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&pkg, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(work.join("pkg"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_eq!(state(&cache, "pkg"), PrepState::Ready);
+        invalidate(&cache.join("work"), "pkg").unwrap();
+        assert_eq!(state(&cache, "pkg"), PrepState::Incomplete);
+        assert!(
+            retire_workspace(&work, clear_retired_workspace)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!work.exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert_eq!(fs::read_dir(cache.join("work")).unwrap().count(), 1);
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn failed_cleanup_isolated_and_failed_reset_never_ready() {
+        let cache = std::env::temp_dir().join(format!("pot-retire-failure-{}", std::process::id()));
+        let work = cache.join("work/pkg");
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(work.join("src")).unwrap();
+        invalidate(&cache.join("work"), "pkg").unwrap();
+        let (retained, error) = retire_workspace(&work, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "fixture",
+            ))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(retained.join("tree/src").is_dir());
+        assert!(!work.exists());
+        assert_eq!(state(&cache, "pkg"), PrepState::Incomplete);
+        fs::create_dir_all(work.join("src")).unwrap();
+        assert_eq!(state(&cache, "pkg"), PrepState::Incomplete);
+        fs::remove_file(marker_path(&cache.join("work"), "pkg")).unwrap();
+        assert_eq!(state(&cache, "pkg"), PrepState::Ready);
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]

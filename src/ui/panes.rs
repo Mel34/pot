@@ -76,6 +76,28 @@ pub fn draw_panes(
     );
 }
 
+fn recipe_status(
+    worker: Option<UiWorkerStatus>,
+    status: Option<&str>,
+    has_artifact: bool,
+    prep: PrepState,
+) -> &'static str {
+    match worker {
+        Some(UiWorkerStatus::Preparing) => "[prep]",
+        Some(UiWorkerStatus::Resetting) => "[reset]",
+        Some(UiWorkerStatus::Cooking) => "[cooking]",
+        Some(UiWorkerStatus::Installing) => "[install]",
+        None if status.is_some_and(|s| s.contains("failed")) => "[failed]",
+        None if status == Some("[update]") => "[update]",
+        None if status == Some("[installed]") => "[installed]",
+        None if prep == PrepState::Incomplete => "[unprep]",
+        None if status == Some("[ready to cook]") => "[ready]",
+        None if status == Some("[cooked successfully]") || has_artifact => "[cooked]",
+        None if prep == PrepState::Ready => "[ready]",
+        None => "[unprep]",
+    }
+}
+
 fn draw_left_pane(
     f: &mut Frame,
     area: Rect,
@@ -137,36 +159,12 @@ fn draw_left_pane(
         .skip(offset)
         .take(visible_rows)
         .map(|(idx, recipe)| {
-            let is_prepared = prepare::state(cache_dir, &recipe.name) == PrepState::Ready;
-
-            let status = match worker_status[idx] {
-                Some(UiWorkerStatus::Preparing) => "[prep]".to_owned(),
-                Some(UiWorkerStatus::Resetting) => "[reset]".to_owned(),
-                Some(UiWorkerStatus::Cooking) => "[cooking]".to_owned(),
-                Some(UiWorkerStatus::Installing) => "[install]".to_owned(),
-                None if cook_status[idx].as_deref() == Some("[update]") => "[update]".to_owned(),
-                None if cook_status[idx].as_deref() == Some("[installed]") => {
-                    "[installed]".to_owned()
-                }
-                None if cook_status[idx]
-                    .as_deref()
-                    .is_some_and(|s| s.contains("install failed")) =>
-                {
-                    "[failed]".to_owned()
-                }
-                None if cook_status[idx].as_deref() == Some("[cooked successfully]") => {
-                    "[cooked]".to_owned()
-                }
-                None if artifacts[idx].is_some() => "[cooked]".to_owned(),
-                None if cook_status[idx]
-                    .as_deref()
-                    .is_some_and(|s| s.contains("failed")) =>
-                {
-                    "[failed]".to_owned()
-                }
-                None if is_prepared => "[ready]".to_owned(),
-                None => "[unprep]".to_owned(),
-            };
+            let status = recipe_status(
+                worker_status[idx],
+                cook_status[idx].as_deref(),
+                artifacts[idx].is_some(),
+                prepare::state(cache_dir, &recipe.name),
+            );
 
             let artifact_info = if let Some(ref art) = artifacts[idx] {
                 clean_artifact(art, artifact_w)
@@ -175,7 +173,7 @@ fn draw_left_pane(
             };
 
             let trunc_name = truncate_end(&recipe.name, name_w);
-            let trunc_status = truncate_end(&status, status_w);
+            let trunc_status = truncate_end(status, status_w);
             let trunc_art = truncate_end(&artifact_info, artifact_w);
 
             let row_text = format!(
@@ -477,5 +475,41 @@ fn draw_right_pane(
                 status_rect,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_artifact_does_not_mask_failed_reset_or_cook() {
+        for failure in [
+            "[prepare failed: permission denied]",
+            "[cook failed: exit status 8]",
+            "[install failed: test]",
+        ] {
+            assert_eq!(
+                recipe_status(None, Some(failure), true, PrepState::Ready),
+                "[failed]"
+            );
+        }
+        assert_eq!(
+            recipe_status(
+                None,
+                Some("[cooked successfully]"),
+                true,
+                PrepState::Incomplete
+            ),
+            "[unprep]"
+        );
+        assert_eq!(
+            recipe_status(None, Some("[ready to cook]"), true, PrepState::Ready),
+            "[ready]"
+        );
+        assert_eq!(
+            recipe_status(None, Some("[cooked successfully]"), true, PrepState::Ready),
+            "[cooked]"
+        );
     }
 }
