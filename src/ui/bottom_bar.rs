@@ -1,3 +1,4 @@
+use crate::commander_ui::keys;
 use ratatui::{layout::Rect, Frame};
 
 
@@ -22,31 +23,33 @@ pub fn draw_bottom_bar(
 ) {
     let f_keys = match (active_pane, right_mode) {
         (ActivePane::Left, _) => vec![
-            ("F1", "Help"),
+            (keys::label(keys::HELP), "Help"),
             ("Enter", enter_label),
-            ("F2", "Cook"),
-            ("F3", "Log"),
-            ("F4", "Reset"),
-            ("F5", "Refresh"),
-            ("F8", "Abort"),
-            ("F10", "Quit"),
+            (keys::label(keys::ACTION), "Cook"),
+            (keys::label(keys::VIEW), "Log"),
+            (keys::label(keys::REFRESH), "Refresh"),
+            (keys::label(keys::REMOVE_OR_ABORT), "Abort"),
+            (keys::label(keys::SPECIAL), "Reset"),
+            (keys::label(keys::QUIT), "Quit"),
         ],
         (ActivePane::Right, RightPaneMode::Patches) => vec![
-            ("F1", "Help"),
+            (keys::label(keys::HELP), "Help"),
             ("Space", "Select"),
             ("Enter", "Verify"),
-            ("F2", "VerAll"),
-            ("F3", "Log"),
-            ("F4", "Reset"),
-            ("F8", "Abort"),
-            ("F10", "Quit"),
+            (keys::label(keys::ACTION), "VerAll"),
+            (keys::label(keys::VIEW), "Log"),
+            (keys::label(keys::REFRESH), "Refresh"),
+            (keys::label(keys::REMOVE_OR_ABORT), "Abort"),
+            (keys::label(keys::SPECIAL), "Reset"),
+            (keys::label(keys::QUIT), "Quit"),
         ],
         (ActivePane::Right, RightPaneMode::BuildLog) => vec![
-            ("F1", "Help"),
+            (keys::label(keys::HELP), "Help"),
             ("Space", "AutoScroll"),
-            ("F3", "Patches"),
-            ("F8", "Abort"),
-            ("F10", "Quit"),
+            (keys::label(keys::VIEW), "Patches"),
+            (keys::label(keys::REFRESH), "Refresh"),
+            (keys::label(keys::REMOVE_OR_ABORT), "Abort"),
+            (keys::label(keys::QUIT), "Quit"),
         ],
     };
 

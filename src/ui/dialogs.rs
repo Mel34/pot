@@ -1,3 +1,4 @@
+use crate::commander_ui::keys;
 use std::io;
 use std::time::Duration;
 
@@ -51,18 +52,18 @@ pub fn draw_help_dialog(f: &mut Frame) {
             "Enter",
             "Left: Prepare → Cook → Install | Right: Verify patch",
         ),
-        ("F1", "Show / hide this Help table"),
-        ("F2", "Cook recipe (Left) / Verify all patches (Right)"),
-        ("F3", "Toggle Right pane: Patches ⇄ Live Build Log"),
-        ("F4", "Reset prepared sources for selected recipe"),
+        (keys::label(keys::HELP), "Show / hide this Help table"),
+        (keys::label(keys::ACTION), "Cook recipe (Left) / Verify all patches (Right)"),
+        (keys::label(keys::VIEW), "Toggle Right pane: Patches ⇄ Live Build Log"),
         (
-            "F5",
+            keys::label(keys::REFRESH),
             "Refresh databases, then check recipes for available updates",
         ),
         (
             "F8 / a",
             "Abort active preparation, compilation, or install",
         ),
+        (keys::label(keys::SPECIAL), "Reset prepared sources for selected recipe"),
         ("F10 / q", "Quit POT"),
     ];
 
