@@ -181,7 +181,7 @@ fn run_mount_overlay(lower: &Path, overlay_root: &Path) -> Result<(), String> {
         work.display()
     );
 
-    let status = Command::new("mount")
+    let output = Command::new("mount")
         .args([
             "-t",
             "overlay",
@@ -190,11 +190,27 @@ fn run_mount_overlay(lower: &Path, overlay_root: &Path) -> Result<(), String> {
             &options,
             &merged.to_string_lossy(),
         ])
-        .status()
+        .output()
         .map_err(|error| format!("failed to execute mount: {error}"))?;
 
-    if !status.success() {
-        return Err(format!("mount failed with exit code: {status}"));
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "mount failed at {} ({}): {}",
+            merged.display(),
+            output.status,
+            if detail.is_empty() {
+                "mount returned no diagnostic"
+            } else {
+                &detail
+            }
+        ));
     }
 
     Ok(())

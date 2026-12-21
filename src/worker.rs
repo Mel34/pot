@@ -391,6 +391,7 @@ pub struct Scheduler {
     waiting_verify_batches: Vec<VerifyBatchReq>,
     active_cook: Option<usize>,
     active_update_checks: HashSet<usize>,
+    failed_prepares: HashSet<usize>,
 }
 
 impl Scheduler {
@@ -425,7 +426,9 @@ impl Scheduler {
                 if self.preparing(request.recipe_index) {
                     self.wait_for_prepare(request);
                     Vec::new()
-                } else if prepared(&request.recipe_name) {
+                } else if prepared(&request.recipe_name)
+                    && !self.failed_prepares.contains(&request.recipe_index)
+                {
                     vec![Action::Verify(request)]
                 } else {
                     // Nothing to verify against yet: prepare first.
@@ -442,7 +445,12 @@ impl Scheduler {
             WorkerCommand::VerifyBatch(request) => {
                 let recipe_index = request.recipe_index;
 
-                if prepared(&request.recipe_name) {
+                if self.preparing(recipe_index) {
+                    self.waiting_verify_batches.push(request);
+                    Vec::new()
+                } else if prepared(&request.recipe_name)
+                    && !self.failed_prepares.contains(&recipe_index)
+                {
                     vec![Action::VerifyBatch(request)]
                 } else {
                     let prepare = PrepareReq {
@@ -453,12 +461,15 @@ impl Scheduler {
                     self.waiting_verify_batches.push(request);
                     let actions = self.prepare(prepare, Vec::new());
 
-                    if self.waiting_verify_batches.iter().any(|batch| {
-                        batch.recipe_index == recipe_index
-                    }) && !self.preparing(recipe_index)
-                        && !self.queue.iter().any(|queued| {
-                            queued.recipe_index == recipe_index
-                        })
+                    if self
+                        .waiting_verify_batches
+                        .iter()
+                        .any(|batch| batch.recipe_index == recipe_index)
+                        && !self.preparing(recipe_index)
+                        && !self
+                            .queue
+                            .iter()
+                            .any(|queued| queued.recipe_index == recipe_index)
                     {
                         let mut actions = actions;
                         actions.extend(self.release_verify_batches(
@@ -495,6 +506,14 @@ impl Scheduler {
                     vec![Action::Emit(WorkerEvent::Cooked {
                         recipe_index: request.recipe_index,
                         result: Err("sources are still being prepared".into()),
+                        overlay: None,
+                    })]
+                } else if self.failed_prepares.contains(&request.recipe_index)
+                    || !prepared(&request.recipe_name)
+                {
+                    vec![Action::Emit(WorkerEvent::Cooked {
+                        recipe_index: request.recipe_index,
+                        result: Err("sources are not prepared; prepare the recipe first".into()),
                         overlay: None,
                     })]
                 } else {
@@ -638,15 +657,10 @@ impl Scheduler {
             .collect()
     }
 
-    fn release_verify_batches(
-        &mut self,
-        recipe_index: usize,
-        reason: &str,
-    ) -> Vec<Action> {
-        let (mine, others): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.waiting_verify_batches)
-                .into_iter()
-                .partition(|batch| batch.recipe_index == recipe_index);
+    fn release_verify_batches(&mut self, recipe_index: usize, reason: &str) -> Vec<Action> {
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_verify_batches)
+            .into_iter()
+            .partition(|batch| batch.recipe_index == recipe_index);
 
         self.waiting_verify_batches = others;
 
@@ -678,6 +692,11 @@ impl Scheduler {
 
     pub fn prepare_finished(&mut self, recipe_index: usize, success: bool) -> Vec<Action> {
         self.active_prepare = None;
+        if success {
+            self.failed_prepares.remove(&recipe_index);
+        } else {
+            self.failed_prepares.insert(recipe_index);
+        }
 
         let mut actions = Vec::new();
 
@@ -691,10 +710,9 @@ impl Scheduler {
         } else {
             actions
                 .extend(self.release_verifies(recipe_index, "source preparation did not finish"));
-            actions.extend(self.release_verify_batches(
-                recipe_index,
-                "source preparation did not finish",
-            ));
+            actions.extend(
+                self.release_verify_batches(recipe_index, "source preparation did not finish"),
+            );
         }
 
         if success {
@@ -789,9 +807,7 @@ fn run_verify_batch(env: &Env, request: &VerifyBatchReq, events: &Sender<WorkerE
             verifications
                 .into_iter()
                 .map(|verification| match verification {
-                    crate::patch::Verification::Applicable(_, _) => {
-                        (PatchStatus::Clean, None)
-                    }
+                    crate::patch::Verification::Applicable(_, _) => (PatchStatus::Clean, None),
                     crate::patch::Verification::Applied(_, _) => (
                         PatchStatus::Clean,
                         Some("already applied to the sources".to_owned()),
@@ -929,9 +945,7 @@ pub fn start(env: Env) -> io::Result<Worker> {
             for task in verify_rx {
                 match task {
                     VerifyTask::Single(request) => run_verify(&env, &request, &events),
-                    VerifyTask::Batch(request) => {
-                        run_verify_batch(&env, &request, &events)
-                    }
+                    VerifyTask::Batch(request) => run_verify_batch(&env, &request, &events),
                 }
             }
         })?
@@ -1047,10 +1061,7 @@ fn run_update_check(
     msgs: &Sender<Msg>,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        crate::package::check_repository_version(
-            &request.recipe_name,
-            &env.repository_name,
-        )
+        crate::package::check_repository_version(&request.recipe_name, &env.repository_name)
     }))
     .unwrap_or_else(|payload| Err(format!("internal error: {}", panic_message(&payload))));
 
@@ -1384,6 +1395,33 @@ mod tests {
 
     const NOT_PREPARED: &dyn Fn(&str) -> bool = &|_| false;
     const PREPARED: &dyn Fn(&str) -> bool = &|_| true;
+
+    #[test]
+    fn failed_reset_blocks_stale_cook_until_successful_prepare() {
+        let mut scheduler = Scheduler::default();
+        assert_eq!(
+            describe(&scheduler.command(prepare_cmd(2), PREPARED)),
+            ["prepare 2"]
+        );
+        assert!(scheduler.prepare_finished(2, false).is_empty());
+        // Even if a failed marker write left the old tree looking prepared.
+        assert_eq!(
+            describe(&scheduler.command(WorkerCommand::Cook(cook_req(2)), PREPARED)),
+            ["cooked 2 ok=false"]
+        );
+        assert_eq!(
+            describe(&scheduler.command(WorkerCommand::Verify(verify_req(2, 0)), PREPARED)),
+            ["prepare 2"]
+        );
+        assert_eq!(
+            describe(&scheduler.prepare_finished(2, true)),
+            ["verify 2/0"]
+        );
+        assert_eq!(
+            describe(&scheduler.command(WorkerCommand::Cook(cook_req(2)), PREPARED)),
+            ["cook 2"]
+        );
+    }
 
     #[test]
     fn update_checks_are_deduplicated_and_conflict_with_same_recipe_work() {

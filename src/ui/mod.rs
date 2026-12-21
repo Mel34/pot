@@ -47,6 +47,7 @@ enum UpdateState {
     Refreshing,
     ReadyToCook,
     CookFailed,
+    PrepareFailed,
     Current,
     CachedNewer,
     CheckFailed,
@@ -64,7 +65,10 @@ fn update_state_for(result: &Result<VersionStatus, String>) -> UpdateState {
 fn should_apply_update_check(state: UpdateState) -> bool {
     !matches!(
         state,
-        UpdateState::Refreshing | UpdateState::ReadyToCook | UpdateState::CookFailed
+        UpdateState::Refreshing
+            | UpdateState::ReadyToCook
+            | UpdateState::CookFailed
+            | UpdateState::PrepareFailed
     )
 }
 
@@ -84,11 +88,7 @@ fn scan_artifact(repo_dir: &Path, recipe_name: &str) -> Option<String> {
     matching.pop()
 }
 
-fn update_verified_patch(
-    recipe: &mut Recipe,
-    patch_index: usize,
-    status: PatchStatus,
-) {
+fn update_verified_patch(recipe: &mut Recipe, patch_index: usize, status: PatchStatus) {
     if let Some(patch) = recipe.patches.get_mut(patch_index) {
         patch.status = status;
         if status == PatchStatus::Failed && patch.selected {
@@ -190,20 +190,34 @@ pub fn run(
                     recipe_index,
                     result,
                 } => {
+                    if matches!(
+                        worker_status[recipe_index],
+                        Some(WorkerStatus::Cooking | WorkerStatus::Installing)
+                    ) {
+                        if let Err(error) = result {
+                            modal = Some(Modal::Notice(format!(
+                                "Cannot prepare while build is active: {error}"
+                            )));
+                        }
+                        continue;
+                    }
+                    let was_resetting =
+                        worker_status[recipe_index] == Some(WorkerStatus::Resetting);
                     worker_status[recipe_index] = None;
                     let was_refreshing = update_states[recipe_index] == UpdateState::Refreshing;
                     match result {
                         Ok(()) => {
                             cook_status[recipe_index] = Some("[ready to cook]".to_owned());
-                            if was_refreshing {
+                            if was_refreshing
+                                || was_resetting
+                                || update_states[recipe_index] == UpdateState::PrepareFailed
+                            {
                                 update_states[recipe_index] = UpdateState::ReadyToCook;
                             }
                         }
                         Err(error) => {
                             cook_status[recipe_index] = Some(format!("[prepare failed: {error}]"));
-                            if was_refreshing {
-                                update_states[recipe_index] = UpdateState::Available;
-                            }
+                            update_states[recipe_index] = UpdateState::PrepareFailed;
                         }
                     }
                 }
@@ -244,10 +258,7 @@ pub fn run(
                             if message.contains("already being cooked") => {}
                         Err(error) => {
                             cook_status[recipe_index] = Some(format!("[cook failed: {error}]"));
-                            if matches!(
-                                update_states[recipe_index],
-                                UpdateState::ReadyToCook | UpdateState::CookFailed
-                            ) {
+                            if update_states[recipe_index] != UpdateState::PrepareFailed {
                                 update_states[recipe_index] = UpdateState::CookFailed;
                             }
                         }
@@ -298,6 +309,12 @@ pub fn run(
                     match update_states[recipe_cursor] {
                         UpdateState::Available => "Refresh",
                         UpdateState::Refreshing => "Wait",
+                        UpdateState::PrepareFailed => "Prepare",
+                        _ if prepare::state(&env.cache_dir, &recipe.name)
+                            == PrepState::Incomplete =>
+                        {
+                            "Prepare"
+                        }
                         UpdateState::ReadyToCook | UpdateState::CookFailed => "Cook",
                         UpdateState::CachedNewer
                             if prepare::state(&env.cache_dir, &recipe.name) == PrepState::Ready =>
@@ -430,9 +447,7 @@ pub fn run(
                                             recipe_index: index,
                                             recipe_name: recipe.name.clone(),
                                         }))
-                                        .map_err(|_| {
-                                            io::Error::other("worker send failed")
-                                        })?;
+                                        .map_err(|_| io::Error::other("worker send failed"))?;
                                 }
                             }
                             Err(error) => {
@@ -491,11 +506,14 @@ pub fn run(
                                         continue;
                                     }
 
-                                    let is_prepared = prepare::state(&env.cache_dir, &recipe.name)
-                                        == PrepState::Ready;
+                                    let prep_state = prepare::state(&env.cache_dir, &recipe.name);
+                                    let is_prepared = prep_state == PrepState::Ready;
 
-                                    if update_states[recipe_cursor] == UpdateState::Available {
-                                        artifacts[recipe_cursor] = None;
+                                    if matches!(
+                                        update_states[recipe_cursor],
+                                        UpdateState::Available | UpdateState::PrepareFailed
+                                    ) || prep_state == PrepState::Incomplete
+                                    {
                                         update_states[recipe_cursor] = UpdateState::Refreshing;
 
                                         let verify = recipe
@@ -601,7 +619,10 @@ pub fn run(
                                         let is_prepared =
                                             prepare::state(&env.cache_dir, &recipe.name)
                                                 == PrepState::Ready;
-                                        if is_prepared {
+                                        if is_prepared
+                                            && update_states[recipe_cursor]
+                                                != UpdateState::PrepareFailed
+                                        {
                                             let patches = recipe
                                                 .patches
                                                 .iter()
@@ -618,6 +639,8 @@ pub fn run(
                                                 .map_err(|_| {
                                                     io::Error::other("worker send failed")
                                                 })?;
+                                        } else {
+                                            modal = Some(Modal::Notice("Sources are not prepared. Use F9 Reset (or Enter to prepare) first.".to_owned()));
                                         }
                                     }
                                 }
@@ -911,6 +934,7 @@ mod update_state_tests {
             UpdateState::Refreshing,
             UpdateState::ReadyToCook,
             UpdateState::CookFailed,
+            UpdateState::PrepareFailed,
         ] {
             assert!(!should_apply_update_check(state), "{state:?}");
         }
